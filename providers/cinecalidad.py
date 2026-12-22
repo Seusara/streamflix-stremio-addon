@@ -175,6 +175,7 @@ def resolve_movie_streams(slug: str) -> list[dict]:
             "name": "StreamFlix [LAT] HD (CineCalidad)",
             "title": f"CineCalidad • Latino HD\n{slug.replace('-', ' ').title()}",
             "url": playable,
+            "embedUrl": embed_url,
         }]
     
     return []

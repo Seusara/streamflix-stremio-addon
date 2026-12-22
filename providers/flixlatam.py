@@ -11,8 +11,8 @@ URL structure:
   Detail:   /pelicula/{slug}         (slug = title-hash)
             /serie/{slug}
   Episode:  /serie/{slug}/temporada/{s}/capitulo/{e}
-  Stream:   /vidurl/{imdb_id}/                       (movies)
-            /vidurl/{imdb_id}-{season}x{episode:02d}/  (episodes)
+  Stream:   embed69.org/f/{imdb_id}/                 (movies)
+            embed69.org/f/{imdb_id}-{season}x{episode:02d}/  (episodes)
 """
 
 import re
@@ -30,6 +30,9 @@ from extractors.hosts import extract_stream
 log = logging.getLogger(__name__)
 
 BASE_URL = "https://flixlatam.com"
+# FlixLatam dropped /vidurl/ (404) and now iframes embed69 directly:
+#   movie:   {PLAYER_URL}/{imdb}/      episode: {PLAYER_URL}/{imdb}-{s}x{ee}/
+PLAYER_URL = "https://embed69.org/f"
 UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) "
@@ -293,8 +296,7 @@ def resolve_movie_streams(imdb_id: str) -> list[dict]:
     Returns a list of Stremio stream dicts:
         [{"name": ..., "title": ..., "url": playable_url}]
     """
-    vidurl = f"/vidurl/{imdb_id}/"
-    r = _get(vidurl, referer=f"{BASE_URL}/pelicula/x")
+    r = _get(f"{PLAYER_URL}/{imdb_id}/", referer=f"{BASE_URL}/")
     if not r:
         return []
 
@@ -306,9 +308,7 @@ def resolve_episode_streams(imdb_id: str, season: int, episode: int) -> list[dic
     """
     Given an IMDb ID + season/episode, fetch the player page and resolve streams.
     """
-    vidurl_id = f"{imdb_id}-{season}x{episode:02d}"
-    vidurl = f"/vidurl/{vidurl_id}/"
-    r = _get(vidurl, referer=f"{BASE_URL}/serie/x")
+    r = _get(f"{PLAYER_URL}/{imdb_id}-{season}x{episode:02d}/", referer=f"{BASE_URL}/")
     if not r:
         return []
 
@@ -335,5 +335,7 @@ def _servers_to_stremio(servers: list[dict]) -> list[dict]:
                 "name": f"StreamFlix {s['name']}".strip(),
                 "title": f"FlixLatam • {s['name']}\nLatino/Castellano/Sub",
                 "url": playable,
+                # Original embed page, for web players that iframe it (ignored by Stremio)
+                "embedUrl": s["url"],
             })
     return streams

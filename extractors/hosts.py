@@ -19,6 +19,7 @@ Supported hosts:
 
 import re
 import base64
+import contextvars
 import logging
 from typing import Optional
 from urllib.parse import urljoin
@@ -583,25 +584,50 @@ def extract_veev(embed_url: str) -> Optional[str]:
 VIMEOS_DOMAINS = ["vimeos.net", "lamovie.link"]
 
 
+def _submit_playback_form(session: requests.Session, page_url: str, html: str) -> Optional[str]:
+    """
+    Some XVS-based hosts (vimeos.net) first serve a 'Loading video...' page
+    with an auto-submitted <form id="playback"> carrying a short-lived
+    challenge. POST it back (same session/cookies) to get the real player page.
+    """
+    form = re.search(r'<form[^>]*id="playback"[^>]*action="([^"]+)"[^>]*>(.*?)</form>', html, re.DOTALL)
+    if not form:
+        return None
+    data = dict(re.findall(r'name="([^"]+)"\s+value="([^"]*)"', form.group(2)))
+    origin = re.match(r"https?://[^/]+", page_url).group(0)
+    r = session.post(
+        urljoin(page_url, form.group(1)),
+        data=data,
+        headers={"Referer": page_url, "Origin": origin},
+        timeout=15,
+    )
+    return r.text if r.status_code == 200 else None
+
+
 def extract_vimeos(embed_url: str) -> Optional[str]:
     """Extract playable URL from Vimeos/LaMovie."""
     try:
-        r = requests.get(embed_url, headers={"User-Agent": UA, "Referer": "https://fanpelis.to/"}, timeout=15)
+        session = requests.Session()
+        session.headers["User-Agent"] = UA
+        r = session.get(embed_url, headers={"Referer": "https://fanpelis.to/"}, timeout=15)
         if r.status_code != 200:
             return None
+        html = r.text
+        if 'id="playback"' in html:
+            html = _submit_playback_form(session, embed_url, html) or ""
         # Look for direct URLs
-        mp4 = re.findall(r"https?://[^\s\"'<>]+\.mp4[^\s\"'<>]*", r.text)
+        mp4 = re.findall(r"https?://[^\s\"'<>]+\.mp4[^\s\"'<>]*", html)
         if mp4:
             return mp4[0]
-        m3u8 = re.findall(r"https?://[^\s\"'<>]+\.m3u8[^\s\"'<>]*", r.text)
+        m3u8 = re.findall(r"https?://[^\s\"'<>]+\.m3u8[^\s\"'<>]*", html)
         if m3u8:
             return m3u8[0]
         # Sources
-        m = re.search(r'sources\s*:\s*\[\{[^}]*["\']file["\']\s*:\s*["\']([^"\']+)["\']', r.text)
+        m = re.search(r'sources\s*:\s*\[\{[^}]*["\']file["\']\s*:\s*["\']([^"\']+)["\']', html)
         if m:
             return m.group(1)
         # Packed JS?
-        for s in re.findall(r"<script[^>]*>(.*?)</script>", r.text, re.DOTALL):
+        for s in re.findall(r"<script[^>]*>(.*?)</script>", html, re.DOTALL):
             if "function(p,a,c,k,e,d)" in s:
                 unpacked = _unpack_dean_edwards(s)
                 if unpacked:
@@ -618,9 +644,35 @@ def extract_vimeos(embed_url: str) -> Optional[str]:
 
 
 # ============================================================
+# Wrapper pages that only iframe another host (videoapp.zip -> vimeos, ...)
+# ============================================================
+WRAPPER_DOMAINS = ["videoapp.zip"]
+
+
+def extract_wrapper(embed_url: str) -> Optional[str]:
+    """Follow the first <iframe> of a wrapper page and extract from the real host."""
+    try:
+        r = requests.get(embed_url, headers={"User-Agent": UA, "Referer": "https://fanpelis.to/"}, timeout=15)
+        if r.status_code != 200:
+            return None
+        for src in re.findall(r'<iframe[^>]+src="([^"]+)"', r.text):
+            src = urljoin(embed_url, src.replace("&amp;", "&"))
+            if any(d in src.lower() for d in WRAPPER_DOMAINS):
+                continue  # don't loop
+            url = extract_stream(src)
+            if url:
+                return url
+        return None
+    except Exception as e:
+        log.warning(f"wrapper extract failed for {embed_url}: {e}")
+        return None
+
+
+# ============================================================
 # Dispatcher
 # ============================================================
 _EXTRACTORS = [
+    ("wrapper", WRAPPER_DOMAINS, extract_wrapper),
     ("vidhide", VIDHIDE_DOMAINS, extract_vidhide),
     ("mixdrop", MIXDROP_DOMAINS, extract_mixdrop),
     ("mp4upload", MP4UPLOAD_DOMAINS, extract_mp4upload),
@@ -638,6 +690,12 @@ _EXTRACTORS = [
 ]
 
 
+# When set (per request/thread context), extract_stream() skips host extraction
+# and returns the embed URL itself. Used by the /embeds endpoint: web players
+# iframe the embed page, so resolving the raw m3u8/mp4 is wasted work there.
+EMBED_ONLY: contextvars.ContextVar[bool] = contextvars.ContextVar("embed_only", default=False)
+
+
 def extract_stream(embed_url: str, host: str = "") -> Optional[str]:
     """
     Try to extract a playable URL from an embed URL.
@@ -649,6 +707,9 @@ def extract_stream(embed_url: str, host: str = "") -> Optional[str]:
     Returns:
         A playable m3u8/mp4 URL, or None if extraction failed.
     """
+    if EMBED_ONLY.get():
+        return embed_url if embed_url.startswith("https://") else None
+
     host_lower = (host or "").lower()
     url_lower = embed_url.lower()
 

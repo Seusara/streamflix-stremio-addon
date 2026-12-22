@@ -91,7 +91,7 @@ def get_tvshows(page: int = 1, query: str = "") -> list[dict]:
 
 def search(query: str, item_type: str = "movies") -> list[dict]:
     """Search Fanpelis."""
-    if item_type == "series":
+    if item_type in ("series", "tvshows"):
         return get_tvshows(page=1, query=query)
     return get_movies(page=1, query=query)
 
@@ -151,8 +151,9 @@ def resolve_streams(post_id: int) -> list[dict]:
             playable = None
         if playable:
             streams.append({
-                "name": f"StreamFlix [{quality[:6]}]",
+                "name": f"StreamFlix [{(lang or '?')[:3].upper()}] {quality}".strip(),
                 "title": f"Fanpelis • {lang} {quality}",
                 "url": playable,
+                "embedUrl": url,
             })
     return streams

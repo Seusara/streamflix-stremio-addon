@@ -120,9 +120,15 @@ def parse_player_page(html: str) -> dict:
             "data_link": [ list of items ],
         }
     """
-    out = {"pow": None, "data_link": []}
+    out = {"pow": None, "link_key": None, "data_link": []}
 
-    # POW_CHALLENGE = 'xxx'; POW_DIFFICULTY = N; POW_SALT = 'yyy';
+    # Current scheme (2026): key = SHA-256(LINK_CHALLENGE + LINK_SALT), no PoW.
+    lc = re.search(r"LINK_CHALLENGE\s*=\s*['\"]([^'\"]+)['\"]", html)
+    ls = re.search(r"LINK_SALT\s*=\s*['\"]([^'\"]+)['\"]", html)
+    if lc and ls:
+        out["link_key"] = hashlib.sha256((lc.group(1) + ls.group(1)).encode("utf-8")).digest()
+
+    # Legacy scheme: POW_CHALLENGE = 'xxx'; POW_DIFFICULTY = N; POW_SALT = 'yyy';
     c = re.search(r"const\s+POW_CHALLENGE\s*=\s*'([^']+)';", html)
     d = re.search(r"const\s+POW_DIFFICULTY\s*=\s*(\d+);", html)
     s = re.search(r"const\s+POW_SALT\s*=\s*'([^']+)';", html)
@@ -133,20 +139,15 @@ def parse_player_page(html: str) -> dict:
             "salt": s.group(1),
         }
 
-    # dataLink = [{...}];
-    m = re.search(r"dataLink\s*=\s*(\[.+?\]);", html, re.DOTALL)
+    # dataLink = [{...}];  — decode the JSON array starting at '[' so nested
+    # brackets inside the payload can't cut it short.
+    m = re.search(r"dataLink\s*=\s*\[", html)
     if m:
         import json
         try:
-            out["data_link"] = json.loads(m.group(1))
+            out["data_link"], _ = json.JSONDecoder().raw_decode(html, m.end() - 1)
         except json.JSONDecodeError:
-            # Try a more greedy regex
-            m2 = re.search(r"dataLink\s*=\s*(\[[\s\S]+?\]);\s*\n", html)
-            if m2:
-                try:
-                    out["data_link"] = json.loads(m2.group(1))
-                except json.JSONDecodeError:
-                    pass
+            pass
 
     return out
 
@@ -163,9 +164,9 @@ def resolve_servers(html: str) -> list[dict]:
     pow_info = parsed["pow"]
     data_link = parsed["data_link"]
 
-    # Derive AES key if PoW present
-    aes_key: Optional[bytes] = None
-    if pow_info:
+    # Derive AES key: LINK_CHALLENGE/LINK_SALT (current) or PoW (legacy)
+    aes_key: Optional[bytes] = parsed.get("link_key")
+    if aes_key is None and pow_info:
         try:
             aes_key = solve_pow(
                 pow_info["challenge"],

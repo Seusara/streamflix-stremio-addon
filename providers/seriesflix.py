@@ -297,8 +297,9 @@ def resolve_episode_streams(slug: str, season: int, episode: int) -> list[dict]:
         if playable:
             streams.append({
                 "name": f"StreamFlix [{lang}] {quality}",
-                "title": f"SeriesFlix • {lang} {quality}\nEl Mentalista T{season}E{episode}",
+                "title": f"SeriesFlix • {lang} {quality}\nT{season}E{episode}",
                 "url": playable,
+                "embedUrl": embed_url,
             })
 
     return streams

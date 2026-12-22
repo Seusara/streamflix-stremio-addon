@@ -111,7 +111,9 @@ def get_anime_list(page: int = 1, query: str = "") -> list[dict]:
     """Get a page of anime from the /animes endpoint."""
     path = "/animes"
     if query:
-        path += f"?q={quote(query)}"
+        # /animes?q= ignores the query (returns the latest list); the real
+        # search lives at /buscar?q=
+        path = f"/buscar?q={quote(query)}"
     if page > 1:
         # Latanime uses ?p=N for pagination (separate from ?q=)
         sep = "&" if query else "?"
@@ -280,6 +282,7 @@ def get_episode_streams(slug: str, episode: int) -> list[dict]:
                 "name": f"StreamFlix {name}",
                 "title": f"Latanime • {name}\nAnime en Castellano/Latino",
                 "url": playable,
+                "embedUrl": embed_url,
             })
 
     return streams

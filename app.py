@@ -7,6 +7,7 @@ Exposes Stremio addon endpoints:
     GET /catalog/:type/:id/search=:query.json (search)
     GET /meta/:type/:id.json                  (metadata)
     GET /stream/:type/:id.json                (stream resolution)
+    GET /embeds/:type/:id.json                (embed pages for web players, e.g. Suenema)
 
 Plus a simple HTML UI at /ui for manual testing (no Gradio, to keep startup fast).
 
@@ -765,6 +766,36 @@ def stream(item_type: str, item_id: str, request: Request):
 
 
 # ============================================================
+# Embeds for web players (Suenema): embed page URLs to <iframe>
+# ============================================================
+_IMDB_RE = re.compile(r"^tt\d{5,10}$")
+
+
+@app.get("/embeds/{item_type}/{item_id}.json")
+def embeds(item_type: str, item_id: str, request: Request):
+    """
+    Like /stream, but returns the providers' embed pages instead of raw
+    m3u8/mp4 links, for players that iframe them (browsers can't send the
+    Referer/cookies those raw links need).
+
+      GET /embeds/movie/tt0816692.json
+      GET /embeds/series/tt0903747:1:1.json
+      -> {"embeds": [{"provider", "name", "title", "url"}]}
+    """
+    err = _require_token(request)
+    if err:
+        return err
+    parts = item_id.replace(".json", "").split(":")
+    if not _IMDB_RE.match(parts[0]):
+        return JSONResponse(status_code=400, content={"error": "Use an IMDb id (tt...)"})
+    if item_type == "movie" and len(parts) == 1:
+        return {"embeds": autoscrape.find_movie_embeds(parts[0])}
+    if item_type == "series" and len(parts) == 3 and parts[1].isdigit() and parts[2].isdigit():
+        return {"embeds": autoscrape.find_episode_embeds(parts[0], int(parts[1]), int(parts[2]))}
+    return JSONResponse(status_code=400, content={"error": "Expected movie/tt... or series/tt...:S:E"})
+
+
+# ============================================================
 # Health check
 # ============================================================
 @app.get("/")
@@ -788,7 +819,7 @@ def stats(request: Request):
         return err
     return {
         "cache": autoscrape.get_cache_stats(),
-        "providers": ["FlixLatam", "Latanime", "SeriesFlix", "TioAnime", "Fanpelis"],
+        "providers": ["FlixLatam", "Fanpelis", "CineCalidad", "SoloLatino", "SeriesFlix", "TioAnime", "Latanime"],
         "auth_required": bool(ADDON_TOKEN),
     }
 

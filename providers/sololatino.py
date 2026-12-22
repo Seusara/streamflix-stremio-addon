@@ -305,6 +305,7 @@ def _process_iframe(iframe_url: str, referer: str) -> list[dict]:
                 "name": f"StreamFlix {s['name']} (SoloLatino)",
                 "title": f"SoloLatino • {s['name']}\nLatino/Castellano/Sub",
                 "url": playable,
+                "embedUrl": s["url"],
             })
     return streams
 

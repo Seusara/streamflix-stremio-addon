@@ -5,7 +5,7 @@ the best streams.
 
 Strategy:
   1. Convert IMDb ID → TMDB ID (using TMDB API if available)
-  2. Search FlixLatam: try /vidurl/{imdb_id}/ directly (works for movies)
+  2. Search FlixLatam: embed69.org/f/{imdb_id}/ directly (movies and episodes)
   3. Search Fanpelis: query API for the title (need TMDB metadata)
   4. Search SeriesFlix: query web search for the title
   5. Rank streams: 1080p > 720p > SD, Latino > Castellano > Sub
@@ -20,6 +20,9 @@ import re
 import time
 import logging
 import concurrent.futures
+import contextvars
+import difflib
+import unicodedata
 from typing import Optional
 
 import requests
@@ -67,13 +70,15 @@ def set_cached_streams(item_type: str, item_id: str, streams: list[dict]) -> Non
 
 
 def invalidate_cache(item_type: str, item_id: str) -> bool:
-    """Remove a specific item from the cache. Returns True if it was present."""
-    key = _cache_key(item_type, item_id)
-    if key in _STREAM_CACHE:
-        del _STREAM_CACHE[key]
-        log.info(f"Cache INVALIDATED for {key}")
-        return True
-    return False
+    """Remove an item (streams and embeds) from the cache. Returns True if it was present."""
+    found = False
+    for t in (item_type, f"embeds-{item_type}"):
+        key = _cache_key(t, item_id)
+        if key in _STREAM_CACHE:
+            del _STREAM_CACHE[key]
+            log.info(f"Cache INVALIDATED for {key}")
+            found = True
+    return found
 
 
 def get_cache_stats() -> dict:
@@ -93,43 +98,110 @@ def get_cache_stats() -> dict:
     }
 
 
-def _tmdb_find(imdb_id: str, is_movie: bool) -> Optional[dict]:
-    """Use TMDB /find to convert IMDb ID → TMDB metadata."""
+def _tmdb_request(path: str, params: dict) -> Optional[dict]:
+    """GET a TMDB v3 endpoint. TMDB_API_KEY may be a v3 key or a v4 read token (eyJ...)."""
     if not TMDB_API_KEY:
         return None
+    headers = {}
+    params = dict(params)
+    if TMDB_API_KEY.startswith("eyJ"):
+        headers["Authorization"] = f"Bearer {TMDB_API_KEY}"
+    else:
+        params["api_key"] = TMDB_API_KEY
     try:
-        r = requests.get(
-            f"{TMDB_BASE}/find/{imdb_id}",
-            params={"api_key": TMDB_API_KEY, "external_source": "imdb_id", "language": "es-ES"},
-            timeout=6,
-        )
-        if r.status_code != 200:
-            return None
-        data = r.json()
-        if is_movie and data.get("movie_results"):
-            m = data["movie_results"][0]
-            return {
-                "tmdb_id": m.get("id"),
-                "title": m.get("title", ""),
-                "overview": m.get("overview", ""),
-                "poster": f"https://image.tmdb.org/t/p/w500{m.get('poster_path')}" if m.get("poster_path") else None,
-                "year": (m.get("release_date") or "")[:4],
-                "rating": m.get("vote_average"),
-                "genres": [],  # would need separate call
-            }
-        if not is_movie and data.get("tv_results"):
-            t = data["tv_results"][0]
-            return {
-                "tmdb_id": t.get("id"),
-                "title": t.get("name", ""),
-                "overview": t.get("overview", ""),
-                "poster": f"https://image.tmdb.org/t/p/w500{t.get('poster_path')}" if t.get("poster_path") else None,
-                "year": (t.get("first_air_date") or "")[:4],
-                "rating": t.get("vote_average"),
-                "genres": [],
-            }
+        r = requests.get(f"{TMDB_BASE}{path}", params=params, headers=headers, timeout=6)
+        return r.json() if r.status_code == 200 else None
     except Exception as e:
-        log.warning(f"TMDB find failed for {imdb_id}: {e}")
+        log.warning(f"TMDB {path} failed: {e}")
+        return None
+
+
+def _tmdb_find(imdb_id: str, is_movie: bool) -> Optional[dict]:
+    """
+    Use TMDB /find to convert IMDb ID -> metadata.
+
+    Returns title (es-MX), every useful title variant (es-MX, es-ES, original)
+    for searching sites that only know the Spanish name, the year, and whether
+    it looks like anime (animation + Japanese).
+    """
+    key_title = "title" if is_movie else "name"
+    key_orig = "original_title" if is_movie else "original_name"
+    key_date = "release_date" if is_movie else "first_air_date"
+    bucket = "movie_results" if is_movie else "tv_results"
+
+    titles: list[str] = []
+    first = None
+    for lang in ("es-MX", "es-ES"):
+        data = _tmdb_request(f"/find/{imdb_id}", {"external_source": "imdb_id", "language": lang})
+        items = (data or {}).get(bucket) or []
+        if not items:
+            continue
+        m = items[0]
+        first = first or m
+        for t in (m.get(key_title), m.get(key_orig)):
+            if t and t not in titles:
+                titles.append(t)
+    if not first:
+        return None
+    return {
+        "tmdb_id": first.get("id"),
+        "title": titles[0],
+        "titles": titles,
+        "overview": first.get("overview", ""),
+        "poster": f"https://image.tmdb.org/t/p/w500{first.get('poster_path')}" if first.get("poster_path") else None,
+        "year": (first.get(key_date) or "")[:4],
+        "rating": first.get("vote_average"),
+        "genres": [],
+        "is_anime": 16 in (first.get("genre_ids") or []) and first.get("original_language") == "ja",
+    }
+
+
+# ============================================================
+# Title matching (pick the right search result, not just the first one)
+# ============================================================
+_NOISE_RE = re.compile(
+    r"\b(ver|online|latino|castellano|subtitulado|sub|espa[nñ]ol|hd|pel[ií]cula|serie|anime)\b",
+    re.IGNORECASE,
+)
+
+
+def _norm(text: str) -> str:
+    text = unicodedata.normalize("NFKD", text or "").encode("ascii", "ignore").decode().lower()
+    text = re.sub(r"\(\d{4}\)", " ", text)
+    text = _NOISE_RE.sub(" ", text)
+    return re.sub(r"[^a-z0-9]+", " ", text).strip()
+
+
+def _pick(results: list[dict], titles: list[str], year: str = "", min_ratio: float = 0.8) -> Optional[dict]:
+    """Return the search result whose name best matches any of the titles."""
+    best, best_score = None, 0.0
+    wanted = [_norm(t) for t in titles if t]
+    for item in results or []:
+        name = item.get("name") or item.get("title") or item.get("slug", "").replace("-", " ")
+        n = _norm(name)
+        if not n:
+            continue
+        score = max((difflib.SequenceMatcher(None, n, w).ratio() for w in wanted), default=0.0)
+        raw = f"{name} {item.get('release_date', '')} {item.get('year', '')}"
+        if year and year in raw:
+            score += 0.1
+        elif year and re.search(r"(19|20)\d{2}", raw):
+            score -= 0.15  # names a different year: probably a remake/other title
+        if score > best_score:
+            best, best_score = item, score
+    return best if best_score >= min_ratio else None
+
+
+def _search_any(search_fn, titles: list[str], year: str = "") -> Optional[dict]:
+    """Try each title variant until a search returns a good match."""
+    for t in titles:
+        try:
+            hit = _pick(search_fn(t), titles, year)
+        except Exception as e:
+            log.warning(f"search failed for {t!r}: {e}")
+            hit = None
+        if hit:
+            return hit
     return None
 
 
@@ -166,188 +238,108 @@ def sort_streams(streams: list[dict]) -> list[dict]:
 # ============================================================
 def _try_flixlatam_movie(imdb_id: str) -> list[dict]:
     """Try FlixLatam with the IMDb ID directly."""
-    try:
-        from providers import flixlatam
-        return flixlatam.resolve_movie_streams(imdb_id)
-    except Exception as e:
-        log.warning(f"FlixLatam movie search failed: {e}")
-        return []
+    from providers import flixlatam
+    return flixlatam.resolve_movie_streams(imdb_id)
 
 
 def _try_flixlatam_episode(imdb_id: str, season: int, episode: int) -> list[dict]:
     """Try FlixLatam episode with the IMDb ID directly."""
-    try:
-        from providers import flixlatam
-        return flixlatam.resolve_episode_streams(imdb_id, season, episode)
-    except Exception as e:
-        log.warning(f"FlixLatam episode search failed: {e}")
+    from providers import flixlatam
+    return flixlatam.resolve_episode_streams(imdb_id, season, episode)
+
+
+def _try_fanpelis_movie(titles: list[str], year: str) -> list[dict]:
+    from providers import fanpelis
+    hit = _search_any(lambda q: fanpelis.search(q, item_type="movies"), titles, year)
+    return fanpelis.resolve_streams(hit["post_id"]) if hit and hit.get("post_id") else []
+
+
+def _try_fanpelis_series(titles: list[str], year: str, season: int, episode: int) -> list[dict]:
+    from providers import fanpelis
+    hit = _search_any(lambda q: fanpelis.search(q, item_type="tvshows"), titles, year)
+    if not hit or not hit.get("slug"):
         return []
-
-
-def _try_fanpelis_movie(title: str) -> list[dict]:
-    """Search Fanpelis by title."""
-    try:
-        from providers import fanpelis
-        results = fanpelis.search(title, item_type="movies")
-        if not results:
-            return []
-        # Take the first match
-        first = results[0]
-        post_id = first.get("post_id")
-        if post_id:
-            return fanpelis.resolve_streams(post_id)
-    except Exception as e:
-        log.warning(f"Fanpelis movie search failed: {e}")
+    info = fanpelis.get_tvshow_detail(hit["slug"])
+    if not info or not info.get("post_id"):
+        return []
+    for ep in fanpelis.get_episodes(info["post_id"]):
+        if ep.get("season") == season and ep.get("episode") == episode:
+            ep_id = ep.get("_id") or ep.get("id")
+            if ep_id:
+                return fanpelis.resolve_streams(ep_id)
     return []
 
 
-def _try_fanpelis_series(title: str, season: int, episode: int) -> list[dict]:
-    """Search Fanpelis series by title."""
-    try:
-        from providers import fanpelis
-        results = fanpelis.search(title, item_type="tvshows")
-        if not results:
-            return []
-        first = results[0]
-        slug = first.get("slug")
-        if not slug:
-            return []
-        # Get episodes
-        info = fanpelis.get_tvshow_detail(slug)
-        if not info or not info.get("post_id"):
-            return []
-        episodes = fanpelis.get_episodes(info["post_id"])
-        # Find the matching episode
-        for ep in episodes:
-            if ep.get("season") == season and ep.get("episode") == episode:
-                ep_id = ep.get("_id") or ep.get("id")
-                if ep_id:
-                    return fanpelis.resolve_streams(ep_id)
-    except Exception as e:
-        log.warning(f"Fanpelis series search failed: {e}")
-    return []
+def _try_seriesflix_series(titles: list[str], year: str, season: int, episode: int) -> list[dict]:
+    from providers import seriesflix
+    hit = _search_any(seriesflix.search_series, titles, year)
+    return seriesflix.resolve_episode_streams(hit["slug"], season, episode) if hit and hit.get("slug") else []
 
 
-def _try_seriesflix_series(title: str, season: int, episode: int) -> list[dict]:
-    """Search SeriesFlix by title."""
-    try:
-        from providers import seriesflix
-        results = seriesflix.search_series(title)
-        if not results:
-            return []
-        first = results[0]
-        slug = first.get("slug")
-        if not slug:
-            return []
-        return seriesflix.resolve_episode_streams(slug, season, episode)
-    except Exception as e:
-        log.warning(f"SeriesFlix search failed: {e}")
-    return []
+def _try_cinecalidad_movie(titles: list[str], year: str) -> list[dict]:
+    from providers import cinecalidad
+    # Some long titles only match by the part before the colon
+    variants = titles + [t.split(":")[0].strip() for t in titles if ":" in t]
+    hit = _search_any(cinecalidad.search_movies, variants, year)
+    return cinecalidad.resolve_movie_streams(hit["slug"]) if hit and hit.get("slug") else []
 
 
-def _try_tioanime(title: str, episode: int) -> list[dict]:
-    """Search TioAnime by title."""
-    try:
-        from providers import tioanime
-        results = tioanime.search_anime(title)
-        if not results:
-            return []
-        first = results[0]
-        slug = first.get("slug")
-        if not slug:
-            return []
-        return tioanime.get_episode_streams(slug, episode)
-    except Exception as e:
-        log.warning(f"TioAnime search failed: {e}")
-    return []
+def _try_sololatino_movie(titles: list[str], year: str) -> list[dict]:
+    from providers import sololatino
+    results_filter = lambda q: [r for r in sololatino.search(q) if r.get("type") == "movie"]
+    hit = _search_any(results_filter, titles, year)
+    return sololatino.resolve_movie_streams(hit["slug"]) if hit and hit.get("slug") else []
 
 
-def _try_latanime(title: str, episode: int) -> list[dict]:
-    """Search Latanime by title."""
-    try:
-        from providers import latanime
-        results = latanime.search_anime(title)
-        if not results:
-            return []
-        first = results[0]
-        slug = first.get("slug")
-        if not slug:
-            return []
-        return latanime.get_episode_streams(slug, episode)
-    except Exception as e:
-        log.warning(f"Latanime search failed: {e}")
-    return []
+def _try_tioanime(titles: list[str], episode: int) -> list[dict]:
+    from providers import tioanime
+    hit = _search_any(tioanime.search_anime, titles)
+    return tioanime.get_episode_streams(hit["slug"], episode) if hit and hit.get("slug") else []
 
 
-def _try_cinecalidad_movie(title: str) -> list[dict]:
-    """Search CineCalidad by title."""
-    try:
-        from providers import cinecalidad
-        results = cinecalidad.search_movies(title)
-        if not results:
-            # Try with just the first word (some titles are long)
-            short_title = title.split(":")[0].strip()
-            if short_title != title:
-                results = cinecalidad.search_movies(short_title)
-        if not results:
-            return []
-        first = results[0]
-        slug = first.get("slug")
-        if not slug:
-            return []
-        return cinecalidad.resolve_movie_streams(slug)
-    except Exception as e:
-        log.warning(f"CineCalidad movie search failed: {e}")
-    return []
+def _try_latanime(titles: list[str], episode: int) -> list[dict]:
+    from providers import latanime
+    hit = _search_any(latanime.search_anime, titles)
+    return latanime.get_episode_streams(hit["slug"], episode) if hit and hit.get("slug") else []
 
 
 # ============================================================
 # Aggregator
 # ============================================================
-def find_movie_streams(imdb_id: str) -> list[dict]:
+_SEARCH_TIMEOUT = int(os.environ.get("SCRAPE_TIMEOUT", "60"))
+_EMPTY_CACHE_TTL = 300  # cache "nothing found" for 5 min only, so a transient outage doesn't stick for 1h
+
+
+def _run_providers(jobs: dict) -> list[dict]:
     """
-    Find streams for a movie given an IMDb ID.
-    
-    Tries all providers in parallel:
-      1. FlixLatam (direct IMDb ID lookup - fastest)
-      2. Fanpelis (search by title via TMDB metadata)
-    
-    Results are cached for 1 hour. Use invalidate_cache() to force refresh.
+    jobs = {provider_name: callable}. Runs them in parallel, tags each stream
+    with the provider, dedupes by URL and sorts by quality. A slow or broken
+    provider never fails the whole request.
     """
-    # Check cache first
-    cached = get_cached_streams("movie", imdb_id)
-    if cached is not None:
-        return cached
-
-    # Get TMDB metadata for title-based searches
-    tmdb_info = _tmdb_find(imdb_id, is_movie=True)
-    title = tmdb_info.get("title") if tmdb_info else ""
-
-    all_streams = []
-
-    # Run searches in parallel
-    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as executor:
-        futures = {
-            executor.submit(_try_flixlatam_movie, imdb_id): "FlixLatam",
-        }
-        if title:
-            futures[executor.submit(_try_fanpelis_movie, title)] = "Fanpelis"
-            futures[executor.submit(_try_cinecalidad_movie, title)] = "CineCalidad"
-
-        for future in concurrent.futures.as_completed(futures, timeout=60):
+    all_streams: list[dict] = []
+    executor = concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(jobs)))
+    # copy_context so per-request flags (EMBED_ONLY) reach the worker threads
+    futures = {executor.submit(contextvars.copy_context().run, fn): name for name, fn in jobs.items()}
+    try:
+        for future in concurrent.futures.as_completed(futures, timeout=_SEARCH_TIMEOUT):
             provider = futures[future]
             try:
-                streams = future.result(timeout=60)
-                for s in streams:
-                    # Tag with provider if not already
-                    if provider not in s.get("name", ""):
-                        s["name"] = f"{s['name']} ({provider})"
-                all_streams.extend(streams)
-                log.info(f"Auto-scrape {provider}: {len(streams)} streams")
+                streams = future.result() or []
             except Exception as e:
                 log.warning(f"Auto-scrape {provider} error: {e}")
+                continue
+            for s in streams:
+                if provider not in s.get("name", ""):
+                    s["name"] = f"{s['name']} ({provider})"
+                s.setdefault("provider", provider)
+            all_streams.extend(streams)
+            log.info(f"Auto-scrape {provider}: {len(streams)} streams")
+    except concurrent.futures.TimeoutError:
+        slow = [futures[f] for f in futures if not f.done()]
+        log.warning(f"Auto-scrape timed out after {_SEARCH_TIMEOUT}s waiting for: {', '.join(slow)}")
+    finally:
+        executor.shutdown(wait=False, cancel_futures=True)
 
-    # Deduplicate by URL
     seen_urls = set()
     deduped = []
     for s in all_streams:
@@ -355,112 +347,123 @@ def find_movie_streams(imdb_id: str) -> list[dict]:
         if url and url not in seen_urls:
             seen_urls.add(url)
             deduped.append(s)
+    return sort_streams(deduped)
 
-    # Sort by quality (best first)
-    sorted_streams = sort_streams(deduped)
-    
-    # Verify streams in parallel (filter out dead/test URLs)
-    log.info(f"Verifying {len(sorted_streams)} streams for movie {imdb_id}...")
-    verified = verify_streams_parallel(sorted_streams)
-    log.info(f"Verified: {len(verified)}/{len(sorted_streams)} streams are working")
-    
-    # Cache the verified result
-    set_cached_streams("movie", imdb_id, verified)
+
+def _finish(item_type: str, cache_id: str, streams: list[dict]) -> list[dict]:
+    log.info(f"Verifying {len(streams)} streams for {item_type} {cache_id}...")
+    verified = verify_streams_parallel(streams)
+    log.info(f"Verified: {len(verified)}/{len(streams)} streams are working")
+    set_cached_streams(item_type, cache_id, verified)
+    if not verified:
+        # Back-date the entry so it expires after _EMPTY_CACHE_TTL instead of _CACHE_TTL
+        key = _cache_key(item_type, cache_id)
+        _STREAM_CACHE[key] = (time.time() - (_CACHE_TTL - _EMPTY_CACHE_TTL), verified)
     return verified
+
+
+def _movie_jobs(imdb_id: str) -> dict:
+    info = _tmdb_find(imdb_id, is_movie=True) or {}
+    titles, year = info.get("titles", []), info.get("year", "")
+
+    jobs = {"FlixLatam": lambda: _try_flixlatam_movie(imdb_id)}
+    if titles:
+        jobs["Fanpelis"] = lambda: _try_fanpelis_movie(titles, year)
+        jobs["CineCalidad"] = lambda: _try_cinecalidad_movie(titles, year)
+        jobs["SoloLatino"] = lambda: _try_sololatino_movie(titles, year)
+    return jobs
+
+
+def find_movie_streams(imdb_id: str) -> list[dict]:
+    """
+    Find streams for a movie given an IMDb ID, across all providers in parallel:
+    FlixLatam (by IMDb ID) + Fanpelis, CineCalidad, SoloLatino (by title, needs TMDB_API_KEY).
+    Results are cached for 1 hour (empty results for 5 minutes).
+    """
+    cached = get_cached_streams("movie", imdb_id)
+    if cached is not None:
+        return cached
+    return _finish("movie", imdb_id, _run_providers(_movie_jobs(imdb_id)))
 
 
 def find_episode_streams(imdb_id: str, season: int, episode: int) -> list[dict]:
     """
-    Find streams for an episode given an IMDb ID.
-    
-    Tries all providers in parallel:
-      1. FlixLatam (direct IMDb ID lookup)
-      2. SeriesFlix (search by title)
-      3. Fanpelis (search by title)
-    
-    Results are cached for 1 hour. Use invalidate_cache() to force refresh.
+    Find streams for an episode given an IMDb ID:
+    FlixLatam (by IMDb ID) + SeriesFlix, Fanpelis (by title), and for anime
+    (season 1 only, these sites number episodes per show) TioAnime + Latanime.
     """
-    # Cache key includes season and episode
     cache_id = f"{imdb_id}:{season}:{episode}"
     cached = get_cached_streams("series", cache_id)
     if cached is not None:
         return cached
+    return _finish("series", cache_id, _run_providers(_episode_jobs(imdb_id, season, episode)))
 
-    tmdb_info = _tmdb_find(imdb_id, is_movie=False)
-    title = tmdb_info.get("title") if tmdb_info else ""
 
-    all_streams = []
+def _episode_jobs(imdb_id: str, season: int, episode: int) -> dict:
+    info = _tmdb_find(imdb_id, is_movie=False) or {}
+    titles, year = info.get("titles", []), info.get("year", "")
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as executor:
-        futures = {
-            executor.submit(_try_flixlatam_episode, imdb_id, season, episode): "FlixLatam",
-        }
-        if title:
-            futures[executor.submit(_try_seriesflix_series, title, season, episode)] = "SeriesFlix"
-            futures[executor.submit(_try_fanpelis_series, title, season, episode)] = "Fanpelis"
+    jobs = {"FlixLatam": lambda: _try_flixlatam_episode(imdb_id, season, episode)}
+    if titles:
+        jobs["SeriesFlix"] = lambda: _try_seriesflix_series(titles, year, season, episode)
+        jobs["Fanpelis"] = lambda: _try_fanpelis_series(titles, year, season, episode)
+        if info.get("is_anime") and season == 1:
+            jobs["TioAnime"] = lambda: _try_tioanime(titles, episode)
+            jobs["Latanime"] = lambda: _try_latanime(titles, episode)
+    return jobs
 
-        for future in concurrent.futures.as_completed(futures, timeout=90):
-            provider = futures[future]
-            try:
-                streams = future.result(timeout=90)
-                for s in streams:
-                    if provider not in s.get("name", ""):
-                        s["name"] = f"{s['name']} ({provider})"
-                all_streams.extend(streams)
-                log.info(f"Auto-scrape {provider}: {len(streams)} streams")
-            except Exception as e:
-                log.warning(f"Auto-scrape {provider} error: {e}")
 
-    seen_urls = set()
-    deduped = []
-    for s in all_streams:
-        url = s.get("url", "")
-        if url and url not in seen_urls:
-            seen_urls.add(url)
-            deduped.append(s)
+# ============================================================
+# Embed pages (for web players such as Suenema)
+# ============================================================
+def _find_embeds(item_type: str, cache_id: str, jobs_fn) -> list[dict]:
+    """
+    Same provider search as the stream functions, but returns the embed page
+    URLs (to iframe) instead of extracting raw m3u8/mp4. Much faster, works
+    for hosts whose direct links are locked to the embed page, and skips the
+    verification step (embeds can't be HEAD-checked meaningfully).
+    """
+    from extractors.hosts import EMBED_ONLY
 
-    # Sort by quality (best first)
-    sorted_streams = sort_streams(deduped)
-    
-    # Verify streams in parallel (filter out dead/test URLs)
-    log.info(f"Verifying {len(sorted_streams)} streams for episode {imdb_id}:{season}:{episode}...")
-    verified = verify_streams_parallel(sorted_streams)
-    log.info(f"Verified: {len(verified)}/{len(sorted_streams)} streams are working")
-    
-    set_cached_streams("series", cache_id, verified)
-    return verified
+    cache_type = f"embeds-{item_type}"
+    cached = get_cached_streams(cache_type, cache_id)
+    if cached is not None:
+        return cached
+    token = EMBED_ONLY.set(True)
+    try:
+        streams = _run_providers(jobs_fn())
+    finally:
+        EMBED_ONLY.reset(token)
+    embeds, seen = [], set()
+    for s in streams:
+        url = s.get("embedUrl") or s.get("url")
+        if not url or url in seen or is_blacklisted(url):
+            continue
+        seen.add(url)
+        embeds.append({
+            "provider": s.get("provider", ""),
+            "name": s.get("name", ""),
+            "title": s.get("title", ""),
+            "url": url,
+        })
+    set_cached_streams(cache_type, cache_id, embeds)
+    if not embeds:
+        _STREAM_CACHE[_cache_key(cache_type, cache_id)] = (time.time() - (_CACHE_TTL - _EMPTY_CACHE_TTL), embeds)
+    return embeds
+
+
+def find_movie_embeds(imdb_id: str) -> list[dict]:
+    return _find_embeds("movie", imdb_id, lambda: _movie_jobs(imdb_id))
+
+
+def find_episode_embeds(imdb_id: str, season: int, episode: int) -> list[dict]:
+    cache_id = f"{imdb_id}:{season}:{episode}"
+    return _find_embeds("series", cache_id, lambda: _episode_jobs(imdb_id, season, episode))
 
 
 def find_anime_streams(title: str, episode: int) -> list[dict]:
-    """
-    Find streams for an anime episode given a title.
-    Searches both TioAnime and Latanime.
-    """
-    all_streams = []
-
-    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
-        futures = {
-            executor.submit(_try_tioanime, title, episode): "TioAnime",
-            executor.submit(_try_latanime, title, episode): "Latanime",
-        }
-        for future in concurrent.futures.as_completed(futures, timeout=60):
-            provider = futures[future]
-            try:
-                streams = future.result(timeout=60)
-                for s in streams:
-                    if provider not in s.get("name", ""):
-                        s["name"] = f"{s['name']} ({provider})"
-                all_streams.extend(streams)
-                log.info(f"Anime search {provider}: {len(streams)} streams")
-            except Exception as e:
-                log.warning(f"Anime search {provider} error: {e}")
-
-    seen_urls = set()
-    deduped = []
-    for s in all_streams:
-        url = s.get("url", "")
-        if url and url not in seen_urls:
-            seen_urls.add(url)
-            deduped.append(s)
-
-    return sort_streams(deduped)
+    """Find streams for an anime episode given a title (TioAnime + Latanime)."""
+    return _run_providers({
+        "TioAnime": lambda: _try_tioanime([title], episode),
+        "Latanime": lambda: _try_latanime([title], episode),
+    })

@@ -216,6 +216,7 @@ def get_episode_streams(slug: str, episode: int) -> list[dict]:
                             "name": f"StreamFlix {name}",
                             "title": f"TioAnime • {name}\n{slug} EP{episode}",
                             "url": playable,
+                            "embedUrl": embed_url,
                         })
         except (json.JSONDecodeError, IndexError) as e:
             log.warning(f"Failed to parse TioAnime videos array: {e}")
