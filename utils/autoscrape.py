@@ -276,8 +276,17 @@ def _try_seriesflix_series(titles: list[str], year: str, season: int, episode: i
     return seriesflix.resolve_episode_streams(hit["slug"], season, episode) if hit and hit.get("slug") else []
 
 
-def _try_cinecalidad_movie(titles: list[str], year: str) -> list[dict]:
+def _try_cinecalidad_episode(tmdb_id, season: int, episode: int) -> list[dict]:
     from providers import cinecalidad
+    return cinecalidad.videoapp_embeds(tmdb_id, season, episode)
+
+
+def _try_cinecalidad_movie(titles: list[str], year: str, tmdb_id=None) -> list[dict]:
+    from providers import cinecalidad
+    # videoapp.zip by TMDB id first: no title search, answers from cloud IPs
+    direct = cinecalidad.videoapp_embeds(tmdb_id)
+    if direct:
+        return direct
     # Some long titles only match by the part before the colon
     variants = titles + [t.split(":")[0].strip() for t in titles if ":" in t]
     hit = _search_any(cinecalidad.search_movies, variants, year)
@@ -369,7 +378,7 @@ def _movie_jobs(imdb_id: str) -> dict:
     jobs = {"FlixLatam": lambda: _try_flixlatam_movie(imdb_id)}
     if titles:
         jobs["Fanpelis"] = lambda: _try_fanpelis_movie(titles, year)
-        jobs["CineCalidad"] = lambda: _try_cinecalidad_movie(titles, year)
+        jobs["CineCalidad"] = lambda: _try_cinecalidad_movie(titles, year, info.get("tmdb_id"))
         jobs["SoloLatino"] = lambda: _try_sololatino_movie(titles, year)
     return jobs
 
@@ -407,6 +416,8 @@ def _episode_jobs(imdb_id: str, season: int, episode: int) -> dict:
     if titles:
         jobs["SeriesFlix"] = lambda: _try_seriesflix_series(titles, year, season, episode)
         jobs["Fanpelis"] = lambda: _try_fanpelis_series(titles, year, season, episode)
+        if info.get("tmdb_id") and not info.get("is_anime"):
+            jobs["CineCalidad"] = lambda: _try_cinecalidad_episode(info["tmdb_id"], season, episode)
         if info.get("is_anime") and season == 1:
             jobs["TioAnime"] = lambda: _try_tioanime(titles, episode)
             jobs["Latanime"] = lambda: _try_latanime(titles, episode)
