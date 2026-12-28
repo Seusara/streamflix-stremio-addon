@@ -31,6 +31,7 @@ import concurrent.futures
 from typing import Optional
 from urllib.parse import quote, urlparse
 
+from utils.urlsafe import is_public_url, same_site
 import requests
 
 log = logging.getLogger(__name__)
@@ -214,7 +215,7 @@ def _build_embeds(links, names: dict) -> list[dict]:
             continue
         if url.startswith("http://"):
             url = "https://" + url[len("http://"):]
-        if url in seen:
+        if url in seen or not is_public_url(url):
             continue
         seen.add(url)
         lang = _LANGS.get(str(item.get("lang") or ""), "SUB")

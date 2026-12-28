@@ -19,6 +19,7 @@ import logging
 from typing import Optional
 from urllib.parse import urljoin, quote_plus, urlparse
 
+from utils.urlsafe import is_public_url, same_site
 import requests
 from bs4 import BeautifulSoup
 
@@ -125,11 +126,11 @@ def _find_episode_url(soup: BeautifulSoup, season: int, episode: int) -> Optiona
 
     for a in links:
         if _episode_number(a.get_text(" ", strip=True)) == episode and a.get("href"):
-            return urljoin(BASE_URL, a["href"])
+            return same_site(BASE_URL, a["href"], "/serie/capitulo/")
     # No "Capitulo X" label matched: fall back to list position.
     if 1 <= episode <= len(links) and links[episode - 1].get("href"):
         if all(_episode_number(a.get_text(" ", strip=True)) is None for a in links):
-            return urljoin(BASE_URL, links[episode - 1]["href"])
+            return same_site(BASE_URL, links[episode - 1]["href"], "/serie/capitulo/")
     return None
 
 
@@ -157,7 +158,7 @@ def episode_embeds(slug: str, season: int, episode: int) -> list[dict]:
             src = (iframe.get("src") or "").strip()
             if src.startswith("//"):
                 src = "https:" + src
-            if not src.startswith("http") or src in seen:
+            if not is_public_url(src) or src in seen:
                 continue
             seen.add(src)
             server = _server_name(src)

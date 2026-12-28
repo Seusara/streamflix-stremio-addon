@@ -19,6 +19,7 @@ import unicodedata
 from typing import Optional
 from urllib.parse import quote, urlparse, parse_qs
 
+from utils.urlsafe import is_public_url, same_site
 import requests
 from bs4 import BeautifulSoup
 
@@ -233,7 +234,7 @@ def _embeds_from_soup(soup: BeautifulSoup) -> list[dict]:
             if not url.startswith("http"):
                 continue
             url = _unwrap(url)
-            if url in seen:
+            if url in seen or not is_public_url(url):
                 continue
             seen.add(url)
             server = _server_name(url)
@@ -272,7 +273,10 @@ def _find_episode_url(slug: str, season: int, episode: int) -> Optional[str]:
             break
     if not season_path:
         return None
-    ssoup = _soup(BASE_URL + season_path, referer=show_url)
+    season_url = same_site(BASE_URL, season_path, "/temporada/")
+    if not season_url:
+        return None
+    ssoup = _soup(season_url, referer=show_url)
     if not ssoup:
         return None
     for a in ssoup.select("a[href*='/episodio/']"):
@@ -280,7 +284,7 @@ def _find_episode_url(slug: str, season: int, episode: int) -> Optional[str]:
         code = " ".join(s.get_text(strip=True) for s in a.select("span")) + " " + path
         m = re.search(r"(\d+)x(\d+)", code, re.I)
         if m and int(m.group(1)) == season and int(m.group(2)) == episode:
-            return BASE_URL + path
+            return same_site(BASE_URL, path, "/episodio/")
     return None
 
 

@@ -23,6 +23,7 @@ import logging
 from typing import Optional
 from urllib.parse import quote, urljoin
 
+from utils.urlsafe import is_public_url, same_site
 import requests
 from bs4 import BeautifulSoup
 
@@ -131,7 +132,7 @@ def _embeds_from_data(datas: list) -> list[dict]:
                     url = str(data[obj["url"]]).strip()
                 except Exception:
                     continue
-                if not url.startswith("http") or (tag, url) in seen:
+                if not is_public_url(url) or (tag, url) in seen:
                     continue
                 seen.add((tag, url))
                 out.append({
