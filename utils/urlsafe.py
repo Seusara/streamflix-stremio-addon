@@ -27,6 +27,9 @@ def is_public_url(url: str) -> bool:
         return False
     if host == "localhost" or host.endswith(_BLOCKED_SUFFIXES) or _UNSAFE_CHARS.search(url):
         return False
+    # plain ASCII hostname syntax only: full-width digits or %-escapes could be normalised into an IP later
+    if not (host.startswith("[") or ":" in host) and not re.fullmatch(r"[a-z0-9._-]+", host):
+        return False
     if host.startswith("[") or ":" in host:  # IPv6 literal
         try:
             return ipaddress.ip_address(host.strip("[]")).is_global
