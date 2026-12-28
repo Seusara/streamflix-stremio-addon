@@ -20,8 +20,11 @@ browse the catalog directly to discover anime.
 """
 
 import re
+import time
 import base64
 import logging
+import unicodedata
+import concurrent.futures
 from typing import Optional
 from urllib.parse import urljoin, quote
 
@@ -156,9 +159,73 @@ def get_home_anime() -> list[dict]:
     return out
 
 
+# ============================================================
+# Search without /buscar
+# ============================================================
+# /buscar sits behind a Cloudflare challenge for cloud IPs (Vercel, Render), while the
+# sitemaps, /anime/{slug} and /ver/{slug}-episodio-{n} pages do not. So when the search
+# page fails, find the slug in the monthly sitemaps (sitemap-YYYY-MM.xml list every
+# /anime/ page), kept in memory for a few hours.
+_SITEMAP_TTL = 6 * 3600
+_sitemap_cache: dict = {"at": 0.0, "slugs": []}
+_LANG_ORDER = ("-latino", "", "-castellano")  # Latin American Spanish first
+
+
+def _sitemap_slugs() -> list[str]:
+    now = time.time()
+    if _sitemap_cache["slugs"] and now - _sitemap_cache["at"] < _SITEMAP_TTL:
+        return _sitemap_cache["slugs"]
+    index = _get("/sitemap.xml")
+    if not index:
+        return _sitemap_cache["slugs"]
+    parts = sorted(set(re.findall(r"https://latanime\.org/sitemap-\d{4}-\d{2}\.xml", index.text)))
+    slugs: set[str] = set()
+    with concurrent.futures.ThreadPoolExecutor(max_workers=16) as pool:
+        for r in pool.map(_get, parts):
+            if r:
+                slugs.update(re.findall(r"latanime\.org/anime/([a-z0-9-]+)", r.text))
+    if slugs:
+        _sitemap_cache.update(at=now, slugs=sorted(slugs))
+    return _sitemap_cache["slugs"]
+
+
+def _slugify(text: str) -> str:
+    text = unicodedata.normalize("NFKD", text or "").encode("ascii", "ignore").decode().lower()
+    return re.sub(r"[^a-z0-9]+", "-", text).strip("-")
+
+
+def match_slugs(query: str, slugs: list[str]) -> list[dict]:
+    """
+    Slugs that look like `query`, as search results (name = slug words). Same show in
+    several languages comes Latino first, then no suffix, then Castellano, so the caller's
+    best-name pick prefers the Latin American dub.
+    """
+    q = _slugify(query)
+    if not q:
+        return []
+    first = q.split("-")[0]
+    hits = [s for s in slugs if s.startswith(first)]
+
+    def base(slug: str) -> str:
+        for suffix in _LANG_ORDER[::2]:
+            if suffix and slug.endswith(suffix):
+                return slug[: -len(suffix)]
+        return slug
+
+    def lang_rank(slug: str) -> int:
+        b = base(slug)
+        return _LANG_ORDER.index(slug[len(b):]) if slug[len(b):] in _LANG_ORDER else len(_LANG_ORDER)
+
+    hits.sort(key=lambda s: (base(s) != q, lang_rank(s), len(s)))
+    return [
+        {"id": f"latanime:{s}", "type": "series", "name": s.replace("-", " "), "poster": None, "slug": s}
+        for s in hits[:40]
+    ]
+
+
 def search_anime(query: str) -> list[dict]:
-    """Search anime by name."""
-    return get_anime_list(page=1, query=query)
+    """Search anime by name: the site's search, or the sitemaps when that is blocked."""
+    return get_anime_list(page=1, query=query) or match_slugs(query, _sitemap_slugs())
 
 
 # ============================================================
