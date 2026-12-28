@@ -179,3 +179,37 @@ def resolve_movie_streams(slug: str) -> list[dict]:
         }]
     
     return []
+
+
+# ============================================================
+# videoapp.zip by TMDB id
+# ============================================================
+# CineCalidad's player is videoapp.zip, addressed by TMDB id (the same scheme Streamflix
+# Reborn uses): /e/movie/{id} and /e/tv/{id}/{season}/{episode}. That page answers from
+# cloud IPs, works for series too, and needs no title search. A title it does not have
+# renders without the player iframe, so the page is checked before offering it.
+VIDEOAPP_URL = "https://videoapp.zip"
+
+
+def videoapp_embeds(tmdb_id, season: Optional[int] = None, episode: Optional[int] = None) -> list[dict]:
+    if not tmdb_id:
+        return []
+    if season is not None and episode is not None:
+        url = f"{VIDEOAPP_URL}/e/tv/{int(tmdb_id)}/{int(season)}/{int(episode)}"
+        label = f"T{int(season)}E{int(episode)}"
+    else:
+        url = f"{VIDEOAPP_URL}/e/movie/{int(tmdb_id)}"
+        label = ""
+    try:
+        r = requests.get(url, headers={**HEADERS, "Referer": FALLBACK_URL + "/"}, timeout=10)
+    except Exception as e:
+        log.warning(f"videoapp {url} failed: {e}")
+        return []
+    if r.status_code != 200 or 'id="frame"' not in r.text:
+        return []
+    return [{
+        "name": "StreamFlix [LAT] HD (CineCalidad)",
+        "title": f"CineCalidad • Latino HD\n{label}".strip(),
+        "url": url,
+        "embedUrl": url,
+    }]
