@@ -153,6 +153,8 @@ def _tmdb_find(imdb_id: str, is_movie: bool) -> Optional[dict]:
         "rating": first.get("vote_average"),
         "genres": [],
         "is_anime": 16 in (first.get("genre_ids") or []) and first.get("original_language") == "ja",
+        "original_language": first.get("original_language") or "",
+        "genre_ids": first.get("genre_ids") or [],
     }
 
 
@@ -276,6 +278,33 @@ def _try_seriesflix_series(titles: list[str], year: str, season: int, episode: i
     return seriesflix.resolve_episode_streams(hit["slug"], season, episode) if hit and hit.get("slug") else []
 
 
+# Providers ported from Streamflix Reborn (Apache-2.0). Same interface:
+#   search(q) -> [{name, slug, type: "movie"|"series", year}], movie_embeds(slug), episode_embeds(slug, s, e)
+_ASIAN_LANGS = {"ko", "zh", "cn", "th", "tw", "ja"}
+
+
+def _try_ported(module: str, titles: list[str], year: str, kind: str,
+                season: Optional[int] = None, episode: Optional[int] = None) -> list[dict]:
+    import importlib
+    mod = importlib.import_module(f"providers.{module}")
+    hit = _search_any(lambda q: [r for r in mod.search(q) if r.get("type") == kind], titles, year)
+    if not hit or not hit.get("slug"):
+        return []
+    if kind == "movie":
+        return mod.movie_embeds(hit["slug"]) if hasattr(mod, "movie_embeds") else []
+    return mod.episode_embeds(hit["slug"], season, episode)
+
+
+def _is_dorama(info: dict) -> bool:
+    return info.get("original_language") in _ASIAN_LANGS and not info.get("is_anime")
+
+
+def _is_cartoon(info: dict) -> bool:
+    # Animation (16) or Kids (10762), not Japanese anime
+    ids = info.get("genre_ids") or []
+    return (16 in ids or 10762 in ids) and not info.get("is_anime")
+
+
 def _try_cinecalidad_episode(tmdb_id, season: int, episode: int) -> list[dict]:
     from providers import cinecalidad
     return cinecalidad.videoapp_embeds(tmdb_id, season, episode)
@@ -380,6 +409,11 @@ def _movie_jobs(imdb_id: str) -> dict:
         jobs["Fanpelis"] = lambda: _try_fanpelis_movie(titles, year)
         jobs["CineCalidad"] = lambda: _try_cinecalidad_movie(titles, year, info.get("tmdb_id"))
         jobs["SoloLatino"] = lambda: _try_sololatino_movie(titles, year)
+        jobs["PelisflixHd"] = lambda: _try_ported("pelisflixhd", titles, year, "movie")
+        if _is_dorama(info):
+            jobs["Doramasflix"] = lambda: _try_ported("doramasflix", titles, year, "movie")
+        if info.get("is_anime"):
+            jobs["AnimeAv1"] = lambda: _try_ported("animeav1", titles, year, "movie")
     return jobs
 
 
@@ -421,6 +455,13 @@ def _episode_jobs(imdb_id: str, season: int, episode: int) -> dict:
         if info.get("is_anime") and season == 1:
             jobs["TioAnime"] = lambda: _try_tioanime(titles, episode)
             jobs["Latanime"] = lambda: _try_latanime(titles, episode)
+            jobs["AnimeAv1"] = lambda: _try_ported("animeav1", titles, year, "series", season, episode)
+        if not info.get("is_anime"):
+            jobs["PelisflixHd"] = lambda: _try_ported("pelisflixhd", titles, year, "series", season, episode)
+        if _is_dorama(info):
+            jobs["Doramasflix"] = lambda: _try_ported("doramasflix", titles, year, "series", season, episode)
+        if _is_cartoon(info):
+            jobs["LaCartoons"] = lambda: _try_ported("lacartoons", titles, year, "series", season, episode)
     return jobs
 
 
